@@ -6,10 +6,9 @@ optax
 dm-haiku
 numpyro
 numba
-tensorboardX
+swanlab>=0.10.6
 ipdb
 PyYAML
-tensorboard
 wandb
 dill==0.3.8
 matplotlib

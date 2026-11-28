@@ -315,3 +315,37 @@ class FlowMatching:
             one_sample = self.sample_with_log_prob_fn(vector_field_param, reference_gn_param)
             keys = random.split(rng_key, obs.shape[0])
             return jax.vmap(one_sample)(keys, obs)
+
+
+def simple_euler_latent(func, z0, t, obs):
+    """Integrate in latent space with a fixed numerical velocity bound."""
+    dt = t[1] - t[0]
+
+    def step(z, time):
+        z = z + dt * jnp.clip(func(obs, z, time), -20.0, 20.0)
+        return z, z
+
+    return jax.lax.scan(step, z0, t[:-1])[1]
+
+
+def sample_aio_bn_fn(key, obs, velocity_field_apply, velocity_params, velocity_state,
+                     reference_apply, reference_params, reference_state, num_timesteps,
+                     use_latent_mirror=True):
+    """Return endpoint and source in action and flow coordinates."""
+    (mean, std), _ = reference_apply(reference_params, reference_state, obs, is_training=False)
+    source = mean if key is None else mean + std * jax.random.normal(key, mean.shape)
+    source = jnp.clip(source, -5.0, 5.0)
+    if not use_latent_mirror:
+        source = jnp.tanh(source)
+
+    def velocity(obs, z, time):
+        time = jnp.broadcast_to(time, z.shape[:-1] + (1,))
+        return velocity_field_apply(velocity_params, velocity_state, obs, z, time, is_training=False)[0]
+
+    times = jnp.linspace(0.0, 1.0, num_timesteps + 1)
+    if use_latent_mirror:
+        endpoint = simple_euler_latent(velocity, source, times, obs)[-1]
+        return jnp.tanh(endpoint), jnp.tanh(source), endpoint, source
+
+    endpoint = simple_euler(velocity, source, times, obs)[-1]
+    return jnp.clip(endpoint, -1.0, 1.0), source, endpoint, source

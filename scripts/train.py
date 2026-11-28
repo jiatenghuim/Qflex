@@ -38,6 +38,7 @@ from relax.algorithm.dpmd import DPMD
 from relax.algorithm.idem import IDEM
 from relax.algorithm.crossq import CrossQ
 from relax.algorithm.flow_exp import FlowExp
+from relax.algorithm.aio_qflex import AIOQFlex
 from relax.buffer import TreeBuffer
 from relax.network.sac import create_sac_net
 from relax.network.dsact import create_dsact_net
@@ -48,7 +49,7 @@ from relax.network.dipo import create_dipo_net
 from relax.network.diffv2 import create_diffv2_net
 from relax.network.qvpo import create_qvpo_net
 from relax.network.crossq import create_crossq_net
-from relax.network.flow import create_flow_net
+from relax.network.flow import create_aio_flow_net, create_flow_net
 from relax.trainer.off_policy import OffPolicyTrainer
 from relax.env import create_env, create_vector_env
 from relax.utils.experience import Experience, ObsActionPair
@@ -69,6 +70,7 @@ if __name__ == "__main__":
 
     parser.add_argument("--suffix", type=str, default="test_use_atp1")
     parser.add_argument("--num_vec_envs", type=int, default=8)
+    parser.add_argument("--sample_per_iteration", type=int, default=1)
     parser.add_argument("--hidden_num", type=int, default=3)
     parser.add_argument("--hidden_dim", type=int, default=256)
     parser.add_argument("--diffusion_steps", type=int, default=20)
@@ -89,12 +91,38 @@ if __name__ == "__main__":
     parser.add_argument("--grad_step_size", type=float, default=1e-2)
     parser.add_argument("--grad_step_num", type=int, default=20)
     parser.add_argument("--record_video", action="store_true", default=False)
+    parser.add_argument("--num_flow_particles", type=int, default=8)
+    parser.add_argument("--beta_opt", type=float, default=0.5)
+    parser.add_argument("--lambda_precond", type=float, default=1e-2)
+    parser.add_argument("--tau_lang", type=float, default=1e-4)
+    parser.add_argument("--target_ess_ratio", type=float, default=0.5)
+    parser.add_argument("--init_tau_ess", type=float, default=1.0)
+    parser.add_argument("--alpha_ent_init", type=float, default=1e-3)
+    parser.add_argument("--target_entropy_scale", type=float, default=-0.5)
+    parser.add_argument("--use_latent_mirror", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--use_affine_precond", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--use_optimistic_ucb", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--use_pos_filter", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--use_flow_entropy", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--use_flow_td_target", type=int, choices=(0, 1), default=0)
+    parser.add_argument("--td_flow_steps", type=int, default=5)
+    parser.add_argument("--src_align_weight", type=float, default=0.05)
     args = parser.parse_args()
+    if args.sample_per_iteration < 1:
+        parser.error("--sample_per_iteration must be at least 1")
 
     if args.debug:
         from jax import config
 
         config.update("jax_disable_jit", True)
+
+    if args.alg == "aio_qflex":
+        if min(args.num_flow_particles, args.diffusion_steps, args.td_flow_steps, args.grad_step_num) < 1:
+            parser.error("AIO-QFlex particle count and step counts must be positive")
+        if min(args.lambda_precond, args.tau_lang, args.grad_step_size) < 0:
+            parser.error("AIO-QFlex regularization, Langevin temperature and gradient step size must be nonnegative")
+        if not (0 < args.target_ess_ratio <= 1 and args.init_tau_ess > 0 and args.alpha_ent_init > 0):
+            parser.error("AIO-QFlex requires ESS ratio in (0, 1] and positive initial temperatures")
 
     master_seed = args.seed
     master_rng, _ = seeding(master_seed)
@@ -277,6 +305,25 @@ if __name__ == "__main__":
             grad_step_size=args.grad_step_size,
             grad_step_num=args.grad_step_num,
         )
+    elif args.alg == "aio_qflex":
+        agent, params = create_aio_flow_net(
+            init_network_key, obs_dim, act_dim, hidden_sizes,
+            num_timesteps=args.diffusion_steps, use_latent_mirror=bool(args.use_latent_mirror),
+        )
+        algorithm = AIOQFlex(
+            agent, params, lr=args.lr, alpha_lr=args.alpha_lr,
+            grad_step_size=args.grad_step_size, grad_step_num=args.grad_step_num,
+            num_particles=args.num_flow_particles, beta_opt=args.beta_opt,
+            lambda_precond=args.lambda_precond, tau_lang=args.tau_lang,
+            target_ess_ratio=args.target_ess_ratio, init_tau_ess=args.init_tau_ess,
+            alpha_ent_init=args.alpha_ent_init, target_entropy_scale=args.target_entropy_scale,
+            src_align_weight=args.src_align_weight, td_flow_steps=args.td_flow_steps,
+            use_affine_precond=bool(args.use_affine_precond),
+            use_optimistic_ucb=bool(args.use_optimistic_ucb),
+            use_pos_filter=bool(args.use_pos_filter),
+            use_flow_entropy=bool(args.use_flow_entropy),
+            use_flow_td_target=bool(args.use_flow_td_target),
+        )
     else:
         raise ValueError(f"Invalid algorithm {args.alg}!")
 
@@ -295,13 +342,14 @@ if __name__ == "__main__":
         buffer=buffer,
         start_step=args.start_step,
         total_step=args.total_step,
-        sample_per_iteration=1,
+        sample_per_iteration=args.sample_per_iteration,
         update_per_iteration=1,
         evaluate_env=eval_env,
         evaluate_n_episode=5,
         save_policy_every=min(int(1e6), int(args.total_step / 20)),
         warmup_with="random",
         log_path=exp_dir,
+        hparams=vars(args).copy(),
         update_log_n_step=1 if args.debug else 1000,
         record_video=args.record_video,
     )
@@ -310,7 +358,8 @@ if __name__ == "__main__":
     log_git_details(log_file=os.path.join(exp_dir, f"{args.alg}.diff"))
 
     args_dict = vars(args)
-    with open("./relax/algorithm/flow_exp.py", "r") as f:
+    algorithm_source = "aio_qflex" if args.alg == "aio_qflex" else "flow_exp"
+    with open(f"./relax/algorithm/{algorithm_source}.py", "r") as f:
         flow_code = f.read()
         f.close()
     args_dict["flow_file"] = flow_code

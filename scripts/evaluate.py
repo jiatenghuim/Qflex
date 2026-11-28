@@ -38,7 +38,7 @@ from relax.network.flow import create_flow_net  # noqa: E402
 from relax.utils.persistence import PersistFunction  # noqa: E402
 
 
-NETWORK_POLICY_ALGS = {"crossq", "flow", "flowexp", "qflex"}
+NETWORK_POLICY_ALGS = {"crossq", "flow", "flowexp", "qflex", "aio_qflex"}
 
 
 def parse_args():
@@ -73,6 +73,8 @@ def infer_algorithm(config: dict, policy_root: Path) -> str:
     if alg:
         return alg
     run_name = policy_root.name.lower()
+    if run_name.startswith("aio_qflex_"):
+        return "aio_qflex"
     for candidate in NETWORK_POLICY_ALGS:
         if candidate in run_name:
             return candidate
@@ -125,6 +127,9 @@ def create_policy_fn(policy_root: Path, config: dict, alg: str, obs_dim: int, ac
     hidden_dim = int(config["hidden_dim"])
     hidden_sizes = [hidden_dim] * hidden_num
     policy_key = jax.random.key(policy_seed)
+
+    if alg == "aio_qflex":
+        return jax.jit(lambda params, obs: policy(*params, obs).flatten())
 
     if alg == "crossq":
         agent, _ = create_crossq_net(policy_key, obs_dim=obs_dim, act_dim=act_dim, hidden_sizes=hidden_sizes)

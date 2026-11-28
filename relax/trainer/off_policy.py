@@ -1,3 +1,4 @@
+import csv
 from pathlib import Path
 import subprocess
 import sys
@@ -6,14 +7,14 @@ from typing import Callable, Optional, Tuple
 import jax
 import numpy as np
 from gymnasium import Env
+import swanlab
 from tqdm import tqdm
-from tensorboardX import SummaryWriter
-from tensorboardX.summary import hparams
 
 from relax.algorithm import Algorithm
 from relax.buffer import ExperienceBuffer
 from relax.env.vector import VectorEnv
 from relax.trainer.accumulator import SampleLog, VectorSampleLog, UpdateLog, Interval
+from relax.trainer.swanlab_logger import init_run
 from relax.utils.experience import Experience
 
 class OffPolicyTrainer:
@@ -70,14 +71,14 @@ class OffPolicyTrainer:
             self.is_vec = False
             self.sample_log = SampleLog()
         self.update_log = UpdateLog()
-        self.last_metrics = {}
+        self.last_evaluation_step = -1
         self.sample_log_interval = Interval(self.sample_log_n_episode)
         self.save_policy_interval = Interval(self.save_policy_every)
 
     def setup(self, dummy_data: Experience):
         self.algorithm.warmup(dummy_data)
 
-        self.logger = SummaryWriter(str(self.log_path))
+        self.logger = init_run(self.log_path, self.hparams)
         self.progress = tqdm(total=self.total_step, desc="Sample Step", disable=None, dynamic_ncols=True)
 
         self.algorithm.save_policy_structure(self.log_path, dummy_data.obs[0])
@@ -192,16 +193,33 @@ class OffPolicyTrainer:
 
                 command = f"{sl.sample_step},{self.log_path / policy_pkl_name}\n"
                 self.evaluator.stdin.write(command.encode())
+                self.log_evaluations()
 
     def add_scalar(self, tag: str, value: float, step: int):
-        self.last_metrics[tag] = value
-        self.logger.add_scalar(tag, value, step)
-        self.logger.flush()
-        
+        self.logger.log({tag: float(value)}, step=int(step))
+
     def add_hist(self, info_hist, step):
-        for tag, value in info_hist.items():
-            self.logger.add_histogram(tag, np.array(value), step)
-        self.logger.flush()
+        if info_hist:
+            histograms = {
+                tag: swanlab.Histogram(np.asarray(value).ravel())
+                for tag, value in info_hist.items()
+            }
+            self.logger.log(histograms, step=step)
+
+    def log_evaluations(self):
+        csv_path = self.log_path / "log.csv"
+        if not csv_path.exists():
+            return
+        with csv_path.open(newline="") as log_file:
+            for row in csv.DictReader(log_file):
+                if None in row.values():
+                    continue
+                step = int(row.pop("step"))
+                if step <= self.last_evaluation_step:
+                    continue
+                metrics = {f"evaluate/{key}": float(value) for key, value in row.items()}
+                self.logger.log(metrics, step=step)
+                self.last_evaluation_step = step
 
     def run(self, key: jax.Array):
         try:
@@ -212,17 +230,15 @@ class OffPolicyTrainer:
             self.finish()
 
     def finish(self):
-        self.env.close()
-        self.algorithm.save(self.log_path / "state.pkl")
-        if self.hparams is not None and len(self.last_metrics) > 0:
-            exp, ssi, sei = hparams(self.hparams, self.last_metrics)
-            self.logger.file_writer.add_summary(exp)
-            self.logger.file_writer.add_summary(ssi)
-            self.logger.file_writer.add_summary(sei)
-        self.logger.close()
-        self.progress.close()
-        self.evaluator.stdin.close()
-        self.evaluator.wait()
+        try:
+            self.env.close()
+            self.algorithm.save(self.log_path / "state.pkl")
+            self.progress.close()
+            self.evaluator.stdin.close()
+            self.evaluator.wait()
+            self.log_evaluations()
+        finally:
+            self.logger.finish()
 
 def create_iter_key_fn(key: jax.Array, sample_per_iteration: int, update_per_iteration: int) -> Callable[[int], Tuple[jax.Array, jax.Array]]:
     def iter_key_fn(step: int):

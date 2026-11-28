@@ -7,6 +7,7 @@ import types
 from typing import Callable, List
 import numpy as np
 import jax, jax.core, jaxlib.xla_client
+from jax.extend import core as extend_core
 
 PATTERN = re.compile(r"^jax")
 
@@ -19,7 +20,7 @@ def initialize_primitives(pattern: re.Pattern = PATTERN):
     for mod_name, mod in sys.modules.items():
         if pattern.match(mod_name):
             for name, obj in mod.__dict__.items():
-                if isinstance(obj, jax.core.Primitive):
+                if isinstance(obj, extend_core.Primitive):
                     registry[obj.name] = obj
     return registry
 
@@ -36,8 +37,8 @@ def make_persist(f: Callable):
         closed_jaxpr, out_descr = jax.make_jaxpr(f, return_shape=True)(*args)
         out_descr_flat, out_tree = jax.tree_util.tree_flatten(out_descr)
 
-        assert all(x.named_shape == {} and x.sharding is None for x in in_descr_flat)
-        assert all(x.named_shape == {} and x.sharding is None for x in out_descr_flat)
+        assert all(getattr(x, "named_shape", {}) == {} and x.sharding is None for x in in_descr_flat)
+        assert all(getattr(x, "named_shape", {}) == {} and x.sharding is None for x in out_descr_flat)
 
         if sig is not None:
             # def f(a, /, b, *args, c, **kwargs): ...
@@ -66,7 +67,7 @@ def make_persist(f: Callable):
 class PersistFunction:
     def __init__(
         self,
-        closed_jaxpr: jax.core.ClosedJaxpr,
+        closed_jaxpr: extend_core.ClosedJaxpr,
         in_tree: jax.tree_util.PyTreeDef,
         in_descr_flat: List[jax.ShapeDtypeStruct],
         out_tree: jax.tree_util.PyTreeDef,
@@ -80,7 +81,7 @@ class PersistFunction:
         self.out_descr_flat = out_descr_flat
         self.arg_names = arg_names
 
-        jaxpr: jax.core.Jaxpr = closed_jaxpr.jaxpr
+        jaxpr: extend_core.Jaxpr = closed_jaxpr.jaxpr
         assert not jaxpr.effects
         # Consider add
         # assert jaxpr.debug_info is None, breakpoint()
@@ -144,14 +145,14 @@ class PersistFunction:
 
 class PersistFunctionPickler(pickle.Pickler):
     def persistent_id(self, obj):
-        if isinstance(obj, jax.core.Primitive):
+        if isinstance(obj, extend_core.Primitive):
             if obj.name in BLACKLIST:
                 raise pickle.PickleError(f"Cannot pickle {obj.name}")
             return f"P:{obj.name}"
         elif isinstance(obj, jaxlib.xla_client.Traceback):
             return "T"
         elif isinstance(obj, types.FunctionType) and "<locals>" in obj.__qualname__:
-            return "C"
+            return None
         return None
 
 class PersistFunctionUnpickler(pickle.Unpickler):

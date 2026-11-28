@@ -13,7 +13,7 @@ from relax.network.blocks import (
     PolicyNetBN,
     QNetBN,
 )
-from relax.utils.flow_matching import FlowMatching, simple_euler
+from relax.utils.flow_matching import FlowMatching, sample_aio_bn_fn, simple_euler
 
 
 class FlowParams(NamedTuple):
@@ -268,3 +268,39 @@ def create_flow_net(
     )
 
     return net, params
+
+
+@dataclass
+class AIOFlowNet(FlowNet):
+    use_latent_mirror: bool = True
+
+    def evaluate_reference_latent(self, key, params, state, obs, is_training=False):
+        (mean, std), state = self.reference_gn.apply(params, state, obs, is_training=is_training)
+        latent = jnp.clip(mean + std * jax.random.normal(key, mean.shape), -5.0, 5.0)
+        action = jnp.tanh(latent)
+        log_jacobian = 2.0 * (jnp.log(2.0) - latent - jax.nn.softplus(-2.0 * latent))
+        logp = jnp.sum(Normal(mean, std).log_prob(latent) - log_jacobian, axis=-1)
+        return latent, action, logp, mean, std, state
+
+    def sample_latent_flow(self, key, params, state, obs, num_timesteps=None):
+        velocity, reference, _ = params
+        velocity_state, reference_state = state
+        return sample_aio_bn_fn(
+            key, jnp.atleast_2d(obs), self.velocity_field.apply, velocity, velocity_state,
+            self.reference_gn.apply, reference, reference_state,
+            self.num_timesteps if num_timesteps is None else num_timesteps, self.use_latent_mirror,
+        )
+
+    def get_action(self, key, policy_params, state, obs):
+        sample_key, mix_key = jax.random.split(key)
+        action, source, _, _ = self.sample_latent_flow(sample_key, policy_params, state, obs)
+        use_flow = jax.random.uniform(mix_key, action.shape[:-1] + (1,)) < policy_params[2]
+        return jnp.where(use_flow, action, source)
+
+    def get_deterministic_action(self, policy_params, state, obs):
+        return self.sample_latent_flow(None, policy_params, state, obs)[0]
+
+
+def create_aio_flow_net(key, obs_dim, act_dim, hidden_sizes, *, num_timesteps=10, use_latent_mirror=True):
+    net, params = create_flow_net(key, obs_dim, act_dim, hidden_sizes, num_timesteps=num_timesteps)
+    return AIOFlowNet(**vars(net), use_latent_mirror=use_latent_mirror), params._replace(exp_prob=jnp.asarray(1.0, dtype=jnp.float32))

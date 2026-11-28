@@ -6,13 +6,12 @@ from numba import njit, types as nt
 import numpy as np
 from gymnasium import Env
 from tqdm import tqdm
-from tensorboardX import SummaryWriter
-from tensorboardX.summary import hparams
 
 from relax.algorithm import Algorithm
 from relax.env import RelaxWrapper
 from relax.env.vector import VectorEnv
 from relax.trainer.accumulator import Interval, VectorFragmentSampleLog
+from relax.trainer.swanlab_logger import init_run
 from relax.utils.experience import GAEExperience
 
 class OnPolicySampler:
@@ -179,13 +178,12 @@ class OnPolicyTrainer:
 
         self.sampler = OnPolicySampler(env, algorithm, self.batch_size, gamma=algorithm.gamma, gae_lambda=algorithm.gae_lambda)
         self.sample_log_interval = Interval(self.sample_log_n_episode)
-        self.last_metrics = {}
 
     def setup(self, dummy_data: GAEExperience):
         self.algorithm.warmup(dummy_data)
 
         # Setup logger
-        self.logger = SummaryWriter(str(self.log_path))
+        self.logger = init_run(self.log_path, self.hparams)
         self.progress = tqdm(range(self.total_iter), desc="Train Step", disable=None, dynamic_ncols=True)
 
         self.algorithm.save_policy_structure(self.log_path, dummy_data.obs[0])
@@ -211,8 +209,7 @@ class OnPolicyTrainer:
                 self.algorithm.save_policy(self.log_path / policy_pkl_name)
 
     def add_scalar(self, tag: str, value: float, step: int):
-        self.last_metrics[tag] = value
-        self.logger.add_scalar(tag, value, step)
+        self.logger.log({tag: float(value)}, step=int(step))
 
     def run(self, key: jax.Array):
         try:
@@ -223,15 +220,12 @@ class OnPolicyTrainer:
             self.finish()
 
     def finish(self):
-        self.sampler.env.close()
-        self.algorithm.save(self.log_path / "state.pkl")
-        if self.hparams is not None and len(self.last_metrics) > 0:
-            exp, ssi, sei = hparams(self.hparams, self.last_metrics)
-            self.logger.file_writer.add_summary(exp)
-            self.logger.file_writer.add_summary(ssi)
-            self.logger.file_writer.add_summary(sei)
-        self.logger.close()
-        self.progress.close()
+        try:
+            self.sampler.env.close()
+            self.algorithm.save(self.log_path / "state.pkl")
+            self.progress.close()
+        finally:
+            self.logger.finish()
 
 def create_iter_key_fn(key: jax.Array, rollout_fragment_length: int) -> Callable[[int], Tuple[jax.Array, jax.Array]]:
     def iter_key_fn(step: int):
