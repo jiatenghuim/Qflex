@@ -38,6 +38,7 @@ from relax.algorithm.dpmd import DPMD
 from relax.algorithm.idem import IDEM
 from relax.algorithm.crossq import CrossQ
 from relax.algorithm.flow_exp import FlowExp
+from relax.algorithm.cl_qflex import CLQFlex
 from relax.algorithm.aio_qflex import AIOQFlex
 from relax.buffer import TreeBuffer
 from relax.network.sac import create_sac_net
@@ -107,6 +108,10 @@ if __name__ == "__main__":
     parser.add_argument("--use_flow_td_target", type=int, choices=(0, 1), default=0)
     parser.add_argument("--td_flow_steps", type=int, default=5)
     parser.add_argument("--src_align_weight", type=float, default=0.05)
+    parser.add_argument("--use_flow_td", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--use_stay_gate", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--use_src_pullback", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--lambda_pull", type=float, default=0.01)
     args = parser.parse_args()
     if args.sample_per_iteration < 1:
         parser.error("--sample_per_iteration must be at least 1")
@@ -287,7 +292,7 @@ if __name__ == "__main__":
             hidden_sizes,
         )
         algorithm = CrossQ(agent, params, lr=args.lr, alpha_lr=args.alpha_lr)
-    elif args.alg == "qflex":
+    elif args.alg in ("qflex", "cl_qflex"):
         agent, params = create_flow_net(
             init_network_key,
             obs_dim,
@@ -297,13 +302,21 @@ if __name__ == "__main__":
             use_bn=True,
             learn_reference_gn=True,
         )
-        algorithm = FlowExp(
+        algorithm_cls = CLQFlex if args.alg == "cl_qflex" else FlowExp
+        cl_options = {}
+        if args.alg == "cl_qflex":
+            cl_options = dict(
+                use_flow_td=bool(args.use_flow_td), use_stay_gate=bool(args.use_stay_gate),
+                use_src_pullback=bool(args.use_src_pullback), lambda_pull=args.lambda_pull,
+            )
+        algorithm = algorithm_cls(
             agent,
             params,
             lr=args.lr,
             alpha_lr=args.alpha_lr,
             grad_step_size=args.grad_step_size,
             grad_step_num=args.grad_step_num,
+            **cl_options,
         )
     elif args.alg == "aio_qflex":
         agent, params = create_aio_flow_net(
@@ -358,7 +371,7 @@ if __name__ == "__main__":
     log_git_details(log_file=os.path.join(exp_dir, f"{args.alg}.diff"))
 
     args_dict = vars(args)
-    algorithm_source = "aio_qflex" if args.alg == "aio_qflex" else "flow_exp"
+    algorithm_source = args.alg if args.alg in ("aio_qflex", "cl_qflex") else "flow_exp"
     with open(f"./relax/algorithm/{algorithm_source}.py", "r") as f:
         flow_code = f.read()
         f.close()
