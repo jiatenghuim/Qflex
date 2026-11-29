@@ -39,9 +39,6 @@ def construct_aio_flow(
 
     particle_obs = jnp.repeat(obs, K, axis=0)
 
-    if not use_latent_mirror:
-        z_init = jnp.clip(z_init, -1.0, 1.0)
-
     def val_fn(z):
         action = jnp.tanh(z) if use_latent_mirror else z
         action = action.reshape(B * K, D)
@@ -55,50 +52,36 @@ def construct_aio_flow(
 
     step_keys = jax.random.split(key, grad_step_num)
 
-    def scan_step(z_curr, step_key):
-        # z_curr: (B, K, D)
-        g = grad_fn(z_curr)  # (B, K, D)
+    rms_decay = 0.9
+
+    def scan_step(carry, step_key):
+        z_curr, v_curr = carry
+        g = grad_fn(z_curr)
 
         if use_affine_precond:
-            # 1. 中心化粒子矩阵 dZ: (B, K, D)
-            z_mean = jnp.mean(z_curr, axis=1, keepdims=True)
-            dz = z_curr - z_mean
-            mean_var = jnp.mean(dz ** 2, axis=(1, 2), keepdims=True)
-            scale = mean_var + lambda_precond + 1e-6
-
-            # Normalize the regularized covariance by its average diagonal.
-            coeff = jnp.einsum("bkd,bjd->bkj", g, dz) / K
-            precond_g = (jnp.einsum("bkj,bjd->bkd", coeff, dz) + lambda_precond * g) / scale
+            v_next = rms_decay * v_curr + (1.0 - rms_decay) * g ** 2
+            # Keep the diagonal finite even when the configured ridge is zero.
+            inv_std = jax.lax.rsqrt(jnp.maximum(v_next + lambda_precond, jnp.finfo(g.dtype).tiny))
+            inv_std_norm = inv_std / (jnp.mean(inv_std, axis=-1, keepdims=True) + 1e-6)
+            precond_g = inv_std_norm * g
         else:
+            v_next = v_curr
+            inv_std_norm = jnp.ones_like(g)
             precond_g = g
 
-        # 稳定步长截断（防止单步爆炸）
         g_norm = jnp.linalg.norm(precond_g, axis=-1, keepdims=True)
         eta_eff = jnp.minimum(grad_step_size, max_step_norm / (g_norm + 1e-6))
         z_next = z_curr + eta_eff * precond_g
 
-        # 3. 各向异性协方差对齐 Langevin 探索噪声 (唤醒原仓库闲置的 noises 机制)
         if tau_lang > 0.0:
-            k1, k2 = jax.random.split(step_key)
-            if use_affine_precond:
-                zeta = jax.random.normal(k1, shape=(B, K, K))
-                xi = jax.random.normal(k2, shape=(B, K, D))
-                noise = (
-                    jnp.einsum("bkj,bjd->bkd", zeta, dz) / jnp.sqrt(K)
-                    + jnp.sqrt(lambda_precond) * xi
-                ) / jnp.sqrt(scale)
-            else:
-                noise = jax.random.normal(k1, shape=(B, K, D))
-            z_next = z_next + jnp.sqrt(2.0 * eta_eff * tau_lang) * noise
+            noise = jax.random.normal(step_key, shape=z_curr.shape, dtype=z_curr.dtype)
+            z_next = z_next + jnp.sqrt(2.0 * eta_eff * tau_lang) * noise * jnp.sqrt(inv_std_norm)
 
-        # 隐空间软边界防止 tanh 彻底梯度消失 (|z| <= 5 => |tanh(z)| <= 0.9999)
         if use_latent_mirror:
             z_next = jnp.clip(z_next, -5.0, 5.0)
-        else:
-            z_next = jnp.clip(z_next, -1.0, 1.0)
-        return z_next, None
+        return (z_next, v_next), None
 
-    z_final, _ = jax.lax.scan(scan_step, z_init, step_keys)
+    (z_final, _), _ = jax.lax.scan(scan_step, (z_init, jnp.zeros_like(z_init)), step_keys)
     z_final = jax.lax.stop_gradient(z_final)
 
     # 计算初始与末端乐观价值，供正改进过滤与监控使用

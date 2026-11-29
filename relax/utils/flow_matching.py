@@ -350,5 +350,5 @@ def sample_aio_bn_fn(key, obs, velocity_field_apply, velocity_params, velocity_s
         endpoint = simple_euler_latent(velocity, source, times, obs)[-1]
         return jnp.tanh(endpoint), jnp.tanh(source), endpoint, source
 
-    endpoint = simple_euler(velocity, source, times, obs, project_actions=True)[-1]
+    endpoint = simple_euler(velocity, source, times, obs, project_actions=False)[-1]
     return endpoint, source, endpoint, source
