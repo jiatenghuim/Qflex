@@ -276,10 +276,16 @@ class AIOFlowNet(FlowNet):
 
     def evaluate_reference_latent(self, key, params, state, obs, is_training=False):
         (mean, std), state = self.reference_gn.apply(params, state, obs, is_training=is_training)
-        latent = jnp.clip(mean + std * jax.random.normal(key, mean.shape), -5.0, 5.0)
+        noise = jax.random.normal(key, mean.shape)
+        raw_latent = mean + std * noise
+        latent = jnp.clip(raw_latent, -5.0, 5.0)
         action = jnp.tanh(latent)
-        log_jacobian = 2.0 * (jnp.log(2.0) - latent - jax.nn.softplus(-2.0 * latent))
-        logp = jnp.sum(Normal(mean, std).log_prob(latent) - log_jacobian, axis=-1)
+        # Score the tanh-transformed Gaussian before the action sampling cap.
+        # Scoring the clipped latent can produce huge residuals at small std.
+        log_normal = -0.5 * (noise ** 2 + jnp.log(2.0 * jnp.pi)) - jnp.log(std)
+        abs_latent = jnp.abs(raw_latent)
+        log_jacobian = 2.0 * (jnp.log(2.0) - abs_latent - jax.nn.softplus(-2.0 * abs_latent))
+        logp = jnp.sum(log_normal - log_jacobian, axis=-1)
         return latent, action, logp, mean, std, state
 
     def sample_latent_flow(self, key, params, state, obs, num_timesteps=None):

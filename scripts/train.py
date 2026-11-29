@@ -99,7 +99,7 @@ if __name__ == "__main__":
     parser.add_argument("--init_tau_ess", type=float, default=1.0)
     parser.add_argument("--alpha_ent_init", type=float, default=1e-3)
     parser.add_argument("--target_entropy_scale", type=float, default=-0.5)
-    parser.add_argument("--use_latent_mirror", type=int, choices=(0, 1), default=1)
+    parser.add_argument("--use_latent_mirror", type=int, choices=(0, 1), default=0)
     parser.add_argument("--use_affine_precond", type=int, choices=(0, 1), default=1)
     parser.add_argument("--use_optimistic_ucb", type=int, choices=(0, 1), default=1)
     parser.add_argument("--use_pos_filter", type=int, choices=(0, 1), default=1)

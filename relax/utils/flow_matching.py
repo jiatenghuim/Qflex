@@ -10,7 +10,7 @@ from jax.scipy.stats.norm import logpdf as norm_logpdf
 PRNGKey = jax.random.PRNGKey
 
 
-def simple_euler(func, x0, t, obs, bound_dim: int = 0) -> list:
+def simple_euler(func, x0, t, obs, bound_dim: int = 0, *, project_actions: bool = False) -> list:
     """Integrate a vector field with a clipped Euler solver.
 
     Args:
@@ -19,6 +19,7 @@ def simple_euler(func, x0, t, obs, bound_dim: int = 0) -> list:
         t: 1-D time grid.
         obs: Observation passed to the vector field.
         bound_dim: Kept for compatibility with existing solver calls.
+        project_actions: Project each updated action onto [-1, 1].
 
     Returns:
         The scanned trajectory over ``t[1:]``.
@@ -35,6 +36,8 @@ def simple_euler(func, x0, t, obs, bound_dim: int = 0) -> list:
         # Clip each Euler step to avoid unstable jumps during sampling.
         dx = dx.clip(-1 / dt, 1 / dt)
         x = x + dt * dx
+        if project_actions:
+            x = jnp.clip(x, -1.0, 1.0)
 
         if is_tuple:
             x = (x, vs)
@@ -347,5 +350,5 @@ def sample_aio_bn_fn(key, obs, velocity_field_apply, velocity_params, velocity_s
         endpoint = simple_euler_latent(velocity, source, times, obs)[-1]
         return jnp.tanh(endpoint), jnp.tanh(source), endpoint, source
 
-    endpoint = simple_euler(velocity, source, times, obs)[-1]
-    return jnp.clip(endpoint, -1.0, 1.0), source, endpoint, source
+    endpoint = simple_euler(velocity, source, times, obs, project_actions=True)[-1]
+    return endpoint, source, endpoint, source

@@ -39,8 +39,11 @@ def construct_aio_flow(
 
     particle_obs = jnp.repeat(obs, K, axis=0)
 
+    if not use_latent_mirror:
+        z_init = jnp.clip(z_init, -1.0, 1.0)
+
     def val_fn(z):
-        action = jnp.tanh(z) if use_latent_mirror else jnp.clip(z, -1.0, 1.0)
+        action = jnp.tanh(z) if use_latent_mirror else z
         action = action.reshape(B * K, D)
         q1, _ = q_apply(q1_params, q1_state, particle_obs, action, is_training=False)
         q2, _ = q_apply(q2_params, q2_state, particle_obs, action, is_training=False)
@@ -60,11 +63,12 @@ def construct_aio_flow(
             # 1. 中心化粒子矩阵 dZ: (B, K, D)
             z_mean = jnp.mean(z_curr, axis=1, keepdims=True)
             dz = z_curr - z_mean
+            mean_var = jnp.mean(dz ** 2, axis=(1, 2), keepdims=True)
+            scale = mean_var + lambda_precond + 1e-6
 
-            # 2. 低秩协方差预条件: M_AI @ g_k = (1/K) * sum_j <dz_j, g_k> * dz_j + lambda * g_k
-            # coeff[b, k, j] = <g[b, k], dz[b, j]>
+            # Normalize the regularized covariance by its average diagonal.
             coeff = jnp.einsum("bkd,bjd->bkj", g, dz) / K
-            precond_g = jnp.einsum("bkj,bjd->bkd", coeff, dz) + lambda_precond * g
+            precond_g = (jnp.einsum("bkj,bjd->bkd", coeff, dz) + lambda_precond * g) / scale
         else:
             precond_g = g
 
@@ -82,7 +86,7 @@ def construct_aio_flow(
                 noise = (
                     jnp.einsum("bkj,bjd->bkd", zeta, dz) / jnp.sqrt(K)
                     + jnp.sqrt(lambda_precond) * xi
-                )
+                ) / jnp.sqrt(scale)
             else:
                 noise = jax.random.normal(k1, shape=(B, K, D))
             z_next = z_next + jnp.sqrt(2.0 * eta_eff * tau_lang) * noise
@@ -112,7 +116,12 @@ def particle_targets(z_init, z_final, q_init, q_final, tau_ess, use_pos_filter):
         has_pos = jnp.any(pos_mask, axis=-1, keepdims=True)       # (B, 1)
 
         # 仅在正改进粒子上做 softmax 归一化；全非正时退化为 stay target (z_final = z_init)
-        masked_logits = jnp.where(pos_mask, delta_q / (tau_ess + 1e-6), -1e9)
+        pos_delta = jnp.where(pos_mask, delta_q, 0.0)
+        pos_scale = jnp.sum(pos_delta, axis=-1, keepdims=True) / (
+            jnp.sum(pos_mask, axis=-1, keepdims=True) + 1e-6
+        )
+        norm_delta = pos_delta / (pos_scale + 1e-6)
+        masked_logits = jnp.where(pos_mask, norm_delta / (tau_ess + 1e-6), -1e9)
         w_pos = jax.nn.softmax(masked_logits, axis=-1)
         w_uniform = jnp.ones((B, K)) / K
         weights = jnp.where(has_pos, w_pos, w_uniform)            # (B, K)
@@ -262,7 +271,8 @@ class AIOQFlex(FlowExp):
                 if use_flow_entropy or use_flow_td_target:
                     coords = mean if agent.use_latent_mirror else jnp.tanh(mean)
                     loss += src_align_weight * jnp.mean(jnp.sum((coords - alignment_target) ** 2, axis=-1))
-                return loss, (ref_state, -jnp.mean(logp))
+                ref_entropy = -jnp.mean(jax.lax.stop_gradient(logp))
+                return loss, (ref_state, ref_entropy)
 
             (ref_loss, (ref_state, ref_entropy)), ref_grad = jax.value_and_grad(reference_loss, has_aux=True)(p.reference_gn)
             ref_updates, ref_opt = self.reference_gn_optim.update(ref_grad, opt.reference_gn)
