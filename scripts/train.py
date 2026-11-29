@@ -292,7 +292,7 @@ if __name__ == "__main__":
             hidden_sizes,
         )
         algorithm = CrossQ(agent, params, lr=args.lr, alpha_lr=args.alpha_lr)
-    elif args.alg in ("qflex", "cl_qflex"):
+    elif args.alg in ("qflex", "o_qflex", "cl_qflex"):
         agent, params = create_flow_net(
             init_network_key,
             obs_dim,
@@ -303,12 +303,14 @@ if __name__ == "__main__":
             learn_reference_gn=True,
         )
         algorithm_cls = CLQFlex if args.alg == "cl_qflex" else FlowExp
-        cl_options = {}
+        flow_options = {}
         if args.alg == "cl_qflex":
-            cl_options = dict(
+            flow_options = dict(
                 use_flow_td=bool(args.use_flow_td), use_stay_gate=bool(args.use_stay_gate),
                 use_src_pullback=bool(args.use_src_pullback), lambda_pull=args.lambda_pull,
             )
+        elif args.alg == "o_qflex":
+            flow_options = dict(use_optimistic_flow=True)
         algorithm = algorithm_cls(
             agent,
             params,
@@ -316,7 +318,7 @@ if __name__ == "__main__":
             alpha_lr=args.alpha_lr,
             grad_step_size=args.grad_step_size,
             grad_step_num=args.grad_step_num,
-            **cl_options,
+            **flow_options,
         )
     elif args.alg == "aio_qflex":
         agent, params = create_aio_flow_net(

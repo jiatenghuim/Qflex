@@ -49,6 +49,7 @@ class FlowExp(Algorithm):
         reward_scale: float = 1,
         grad_step_size: float = 1e-2,
         grad_step_num: int = 20,
+        use_optimistic_flow: bool = False,
     ):
         """Initialize Qflex networks, optimizers, and the JIT update."""
         self.agent = agent
@@ -219,11 +220,13 @@ class FlowExp(Algorithm):
                     return q
 
                 def q_singe_eval(single_obs, single_action):
-                    """Evaluate one observation/action pair for action gradients."""
+                    """Evaluate the exploration objective for one action gradient."""
                     single_obs = single_obs.reshape(1, -1)
                     single_action = single_action.reshape(1, -1)
                     q1, _ = self.agent.q(target_q1_params, q1_state, single_obs, single_action, is_training=False)
                     q2, _ = self.agent.q(target_q2_params, q2_state, single_obs, single_action, is_training=False)
+                    if use_optimistic_flow:
+                        return 0.5 * (q1 + q2) + 0.25 * jnp.abs(q1 - q2)
                     q = jnp.minimum(q1, q2)
                     return q
 
