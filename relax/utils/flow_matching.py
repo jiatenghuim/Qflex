@@ -352,3 +352,23 @@ def sample_aio_bn_fn(key, obs, velocity_field_apply, velocity_params, velocity_s
 
     endpoint = simple_euler(velocity, source, times, obs, project_actions=False)[-1]
     return endpoint, source, endpoint, source
+
+
+
+def sample_shortcut_bn_fn(key, obs, velocity_field_apply, velocity_params, velocity_state,
+                          reference_apply, reference_params, reference_state, num_timesteps=2):
+    """Integrate a step-conditioned velocity field from the reference Gaussian."""
+    (mean, std), _ = reference_apply(reference_params, reference_state, obs, is_training=False)
+    x0 = jnp.tanh(mean + std * jax.random.normal(key, mean.shape))
+    dt = 1.0 / num_timesteps
+    d = jnp.full(x0.shape[:-1] + (1,), dt, dtype=x0.dtype)
+    times = jnp.arange(num_timesteps, dtype=x0.dtype) * dt
+
+    def step(x, t):
+        v, _ = velocity_field_apply(
+            velocity_params, velocity_state, obs, x, jnp.full_like(d, t), d, is_training=False
+        )
+        return x + dt * jnp.clip(v, -4.0, 4.0), None
+
+    endpoint, _ = jax.lax.scan(step, x0, times)
+    return endpoint, x0

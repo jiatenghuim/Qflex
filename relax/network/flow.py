@@ -12,10 +12,9 @@ from relax.network.blocks import (
     PolicyNet,
     PolicyNetBN,
     QNetBN,
-    QNetDistBN,
+    ShortcutVelocityFieldBN,
 )
-from relax.utils.hl_gauss import SymlogHLGauss
-from relax.utils.flow_matching import FlowMatching, sample_aio_bn_fn, simple_euler
+from relax.utils.flow_matching import FlowMatching, sample_aio_bn_fn, sample_shortcut_bn_fn, simple_euler
 
 
 class FlowParams(NamedTuple):
@@ -184,23 +183,24 @@ def create_flow_net(
     template_act: jax.Array = None,
     use_bn: bool = True,
     learn_reference_gn: bool = True,
-    _hl_gauss: Optional[SymlogHLGauss] = None,
+    _shortcut: bool = False,
 ) -> Tuple[FlowNet, FlowParams]:
     """Create Qflex networks and initialize their parameters."""
     if use_bn:
-        def critic(obs, act, is_training):
-            if _hl_gauss is not None:
-                return QNetDistBN(hidden_sizes, _hl_gauss.num_bins)(obs, act, is_training=is_training)
-            return QNetBN(hidden_sizes, activation)(obs, act, is_training=is_training)
-
-        q = hk.without_apply_rng(hk.transform_with_state(critic))
-        velocity_field = hk.without_apply_rng(
+        q = hk.without_apply_rng(
             hk.transform_with_state(
-                lambda obs, act, t, is_training: FlowVelocityFieldBN(act_dim, hidden_sizes, velocity_activation)(
-                    obs, act, t, is_training=is_training
-                )
+                lambda obs, act, is_training: QNetBN(hidden_sizes, activation)(obs, act, is_training=is_training)
             )
         )
+        if _shortcut:
+            velocity_fn = lambda obs, act, t, d, is_training: ShortcutVelocityFieldBN(
+                act_dim, hidden_sizes, velocity_activation
+            )(obs, act, t, d, is_training=is_training)
+        else:
+            velocity_fn = lambda obs, act, t, is_training: FlowVelocityFieldBN(
+                act_dim, hidden_sizes, velocity_activation
+            )(obs, act, t, is_training=is_training)
+        velocity_field = hk.without_apply_rng(hk.transform_with_state(velocity_fn))
         if learn_reference_gn:
             reference_gn = hk.without_apply_rng(
                 hk.transform_with_state(
@@ -225,12 +225,10 @@ def create_flow_net(
             target_q1_params = q1_params
             target_q2_params = q2_params
 
+            time = jnp.zeros((1, 1), dtype=jnp.int32)
+            time_inputs = (time, time) if _shortcut else (time,)
             velocity_field_params, velocity_field_state = velocity_field.init(
-                velocity_field_key,
-                obs,
-                act,
-                jnp.zeros((1, 1), dtype=jnp.int32),
-                is_training=True,
+                velocity_field_key, obs, act, *time_inputs, is_training=True
             )
 
             reference_gn_params, reference_gn_state = (
@@ -274,21 +272,38 @@ def create_flow_net(
     return net, params
 
 
-@dataclass
-class HLFlowNet(FlowNet):
-    hl_gauss: Optional[SymlogHLGauss] = None
+class FastFlowNet(FlowNet):
+    def sample_shortcut(self, key, obs, velocity_params, velocity_state, reference_params, reference_state):
+        return sample_shortcut_bn_fn(
+            key, jnp.atleast_2d(obs), self.velocity_field.apply, velocity_params, velocity_state,
+            self.reference_gn.apply, reference_params, reference_state, self.num_timesteps,
+        )
 
-    def q_value(self, params, state, obs, act, is_training=False):
-        logits, state = self.q(params, state, obs, act, is_training=is_training)
-        return self.hl_gauss.logits_to_value(logits), state
+    def get_action(self, key, policy_params, state, obs):
+        velocity_params, reference_params, exp_prob = policy_params
+        velocity_state, reference_state = state
+        sample_key = jax.random.split(key, 1)[0]
+        action, source = self.sample_shortcut(
+            sample_key, obs, velocity_params, velocity_state, reference_params, reference_state
+        )
+        use_flow = jax.random.choice(
+            sample_key, jnp.array([0, 1]), p=jnp.array([1 - exp_prob, exp_prob]),
+            shape=(action.shape[0], 1),
+        )
+        return jnp.where(use_flow, action, source)
+
+    def get_deterministic_action(self, policy_params, state, obs):
+        velocity_params, reference_params, _ = policy_params
+        velocity_state, reference_state = state
+        return self.sample_shortcut(
+            jax.random.key(0), obs, velocity_params, velocity_state, reference_params, reference_state
+        )[0]
 
 
-def create_hl_flow_net(key, obs_dim, act_dim, hidden_sizes, *, num_timesteps=20,
-                       num_bins=101, hl_sigma_ratio=0.75):
-    hl_gauss = SymlogHLGauss(num_bins=num_bins, sigma_ratio=hl_sigma_ratio)
+def create_fast_flow_net(key, obs_dim, act_dim, hidden_sizes, *, num_timesteps=2):
     net, params = create_flow_net(key, obs_dim, act_dim, hidden_sizes,
-                                  num_timesteps=num_timesteps, _hl_gauss=hl_gauss)
-    return HLFlowNet(**vars(net), hl_gauss=hl_gauss), params
+                                  num_timesteps=num_timesteps, _shortcut=True)
+    return FastFlowNet(**vars(net)), params
 
 
 @dataclass

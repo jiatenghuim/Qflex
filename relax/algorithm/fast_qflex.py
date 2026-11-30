@@ -13,7 +13,7 @@ import haiku as hk
 from relax.algorithm.base import Algorithm
 from relax.utils.experience import Experience
 from relax.utils.typing_utils import Metric
-from relax.network.flow import HLFlowNet, FlowParams
+from relax.network.flow import FastFlowNet, FlowParams
 from relax.utils.persistence import make_persist
 
 
@@ -34,12 +34,12 @@ class FlowExpTrainState(NamedTuple):
     opt_state: FlowExpOptStates
 
 
-class HLQFlex(Algorithm):
+class FastQFlex(Algorithm):
     """Off-policy Qflex algorithm with Q-guided flow construction."""
 
     def __init__(
         self,
-        agent: HLFlowNet,
+        agent: FastFlowNet,
         params: FlowParams,
         *,
         gamma: float = 0.99,
@@ -116,22 +116,41 @@ class HLQFlex(Algorithm):
 
             action_max = jnp.max(jnp.abs(action), axis=1, keepdims=True)
             next_logp_sum = jnp.sum(next_logp, axis=-1)
-            paired_obs = jnp.concatenate([obs, next_obs], axis=0)
-            paired_action = jnp.concatenate([action, next_action], axis=0)
+            catted_q1, _ = self.agent.q(
+                q1_params,
+                q1_state,
+                jnp.concatenate([obs, next_obs], axis=0),
+                jnp.concatenate([action, next_action], axis=0),
+                is_training=True,
+            )
 
-            def paired_q(params, bn_state):
-                logits, bn_state = self.agent.q(params, bn_state, paired_obs, paired_action, is_training=True)
-                current, target = jnp.split(logits, 2)
-                return current, target, bn_state
+            catted_q2, _ = self.agent.q(
+                q2_params,
+                q2_state,
+                jnp.concatenate([obs, next_obs], axis=0),
+                jnp.concatenate([action, next_action], axis=0),
+                is_training=True,
+            )
 
-            hl_gauss = self.agent.hl_gauss
-            target1 = hl_gauss.logits_to_value(paired_q(q1_params, q1_state)[1])
-            target2 = hl_gauss.logits_to_value(paired_q(q2_params, q2_state)[1])
-            q_backup = jax.lax.stop_gradient(reward + (1 - done) * self.gamma * jnp.minimum(target1, target2))
+            _, q1_target = jnp.split(catted_q1, 2)
+            _, q2_target = jnp.split(catted_q2, 2)
+
+            q_target = jnp.minimum(q1_target, q2_target)
+            q_backup = reward + (1 - done) * self.gamma * q_target
 
             def q_loss_fn(q_params: hk.Params, q_state: hk.State) -> jax.Array:
-                current_logits, _, q_state = paired_q(q_params, q_state)
-                return hl_gauss.cross_entropy_loss(current_logits, q_backup), q_state
+                """Compute Bellman regression loss for one Q network."""
+                catted_q, q_state = self.agent.q(
+                    q_params,
+                    q_state,
+                    jnp.concatenate([obs, next_obs], axis=0),
+                    jnp.concatenate([action, next_action], axis=0),
+                    is_training=True,
+                )
+                current_q_values, _ = jnp.split(catted_q, 2)
+
+                q_loss = jnp.mean((current_q_values - jax.lax.stop_gradient(q_backup)) ** 2)
+                return q_loss, q_state
 
             (q1_loss, q1_state), q1_grads = jax.value_and_grad(q_loss_fn, has_aux=True)(q1_params, q1_state)
             (q2_loss, q2_state), q2_grads = jax.value_and_grad(q_loss_fn, has_aux=True)(q2_params, q2_state)
@@ -152,8 +171,8 @@ class HLQFlex(Algorithm):
                     ref_eval_key, reference_gn_params, reference_gn_state, obs, is_training=True
                 )
 
-                q1, _ = self.agent.q_value(target_q1_params, q1_state, obs, new_action, is_training=False)
-                q2, _ = self.agent.q_value(target_q2_params, q2_state, obs, new_action, is_training=False)
+                q1, _ = self.agent.q(target_q1_params, q1_state, obs, new_action, is_training=False)
+                q2, _ = self.agent.q(target_q2_params, q2_state, obs, new_action, is_training=False)
                 q = jnp.minimum(q1, q2)
 
                 reference_gn_loss = -q.reshape(-1, 1)
@@ -194,8 +213,8 @@ class HLQFlex(Algorithm):
 
                 def q_eval(action):
                     """Evaluate the clipped double-Q target for a batch of actions."""
-                    q1, _ = self.agent.q_value(target_q1_params, q1_state, next_obs, action, is_training=False)
-                    q2, _ = self.agent.q_value(target_q2_params, q2_state, next_obs, action, is_training=False)
+                    q1, _ = self.agent.q(target_q1_params, q1_state, next_obs, action, is_training=False)
+                    q2, _ = self.agent.q(target_q2_params, q2_state, next_obs, action, is_training=False)
                     q = jnp.minimum(q1, q2)
                     return q
 
@@ -203,8 +222,8 @@ class HLQFlex(Algorithm):
                     """Evaluate one observation/action pair for action gradients."""
                     single_obs = single_obs.reshape(1, -1)
                     single_action = single_action.reshape(1, -1)
-                    q1, _ = self.agent.q_value(target_q1_params, q1_state, single_obs, single_action, is_training=False)
-                    q2, _ = self.agent.q_value(target_q2_params, q2_state, single_obs, single_action, is_training=False)
+                    q1, _ = self.agent.q(target_q1_params, q1_state, single_obs, single_action, is_training=False)
+                    q2, _ = self.agent.q(target_q2_params, q2_state, single_obs, single_action, is_training=False)
                     q = jnp.minimum(q1, q2)
                     return q
 
@@ -254,21 +273,39 @@ class HLQFlex(Algorithm):
                 q_diff_init = q_flow_update - q_init
                 q_diff_flow = q_diff_init
 
-                mc_num = 1
-                wide_obs = jnp.repeat(next_obs, mc_num, axis=0)
-                t = jax.random.uniform(vel_eval_key, (next_obs.shape[0] * mc_num, 1))
+                batch_size = next_obs.shape[0]
+                n_sc = batch_size // 4
+                n_cfm = batch_size - n_sc
+                cfm_key, sc_key = jax.random.split(vel_eval_key)
+                t_cfm = jax.random.uniform(cfm_key, (n_cfm, 1))
+                displacement = action_flow_update - action_init
+                xt_cfm = action_init[:n_cfm] + t_cfm * displacement[:n_cfm]
 
-                normal_sample = action_init
-                wide_normal_sample = jnp.repeat(normal_sample, mc_num, axis=0)
+                k_d, k_t = jax.random.split(sc_key)
+                d_choices = jnp.array([1 / 16, 1 / 8, 1 / 4, 1 / 2])
+                d_small = d_choices[jax.random.randint(k_d, (n_sc, 1), 0, len(d_choices))]
+                d_double = 2 * d_small
+                t_sc = jnp.floor(jax.random.uniform(k_t, (n_sc, 1)) / d_double) * d_double
+                xt_sc = action_init[n_cfm:] + t_sc * displacement[n_cfm:]
+                obs_sc = next_obs[n_cfm:]
 
-                wide_updated_action = jnp.repeat(action_flow_update, mc_num, axis=0)
-                temp_action = (1 - t) * wide_normal_sample + t * wide_updated_action
-                temp_velocity, velocity_field_state = self.agent.flow.velocity_field_apply(
-                    velocity_field_params, velocity_field_state, wide_obs, temp_action, t, is_training=True
+                apply = self.agent.velocity_field.apply
+                v1, _ = apply(velocity_field_params, velocity_field_state, obs_sc, xt_sc, t_sc,
+                              d_small, is_training=False)
+                v2, _ = apply(velocity_field_params, velocity_field_state, obs_sc, xt_sc + d_small * v1,
+                              t_sc + d_small, d_small, is_training=False)
+                target_sc = jax.lax.stop_gradient(0.5 * (v1 + v2))
+                target_velocity = jnp.concatenate((displacement[:n_cfm], target_sc), axis=0)
+                prediction, velocity_field_state = apply(
+                    velocity_field_params, velocity_field_state, next_obs,
+                    jnp.concatenate((xt_cfm, xt_sc), axis=0),
+                    jnp.concatenate((t_cfm, t_sc), axis=0),
+                    jnp.concatenate((jnp.zeros_like(t_cfm), d_double), axis=0),
+                    is_training=True,
                 )
-
-                target_velocity = wide_updated_action - wide_normal_sample
-                velocity_loss = (temp_velocity - target_velocity) ** 2
+                velocity_loss = (prediction - target_velocity) ** 2
+                cfm_loss = jnp.mean(velocity_loss[:n_cfm])
+                shortcut_loss = jnp.sum(velocity_loss[n_cfm:]) / max(1, n_sc * action_init.shape[-1])
 
                 target_vel_norm = jnp.linalg.norm(target_velocity, axis=1)
                 target_vel_max = jnp.max(jnp.abs(target_velocity), axis=1)
@@ -286,6 +323,8 @@ class HLQFlex(Algorithm):
                     grad_norm,
                     grad_max,
                     bound__width,
+                    cfm_loss,
+                    shortcut_loss,
                 )
 
             (velocity_field_loss, aux), velocity_field_grads = jax.value_and_grad(velocity_field_loss_fn, has_aux=True)(
@@ -306,25 +345,26 @@ class HLQFlex(Algorithm):
                 grad_norm,
                 grad_max,
                 bound_width,
+                cfm_loss,
+                shortcut_loss,
             ) = aux
             velocity_field_update, velocity_field_opt_state = self.velocity_field_optim.update(
                 velocity_field_grads, velocity_field_opt_state
             )
             velocity_field_params = optax.apply_updates(velocity_field_params, velocity_field_update)
 
-            action_flow, action_init = self.agent.flow.sample(
+            action_flow, action_init = self.agent.sample_shortcut(
                 key,
                 obs,
                 velocity_field_params,
                 velocity_field_state,
                 reference_gn_params,
                 reference_gn_state,
-                is_training=False,
             )
 
             def q_eval(action, obs):
-                q1, _ = self.agent.q_value(target_q1_params, q1_state, obs, action, is_training=False)
-                q2, _ = self.agent.q_value(target_q2_params, q2_state, obs, action, is_training=False)
+                q1, _ = self.agent.q(target_q1_params, q1_state, obs, action, is_training=False)
+                q2, _ = self.agent.q(target_q2_params, q2_state, obs, action, is_training=False)
                 q = jnp.minimum(q1, q2)
                 return q
 
@@ -364,6 +404,8 @@ class HLQFlex(Algorithm):
                 "q_init": jnp.mean(q_init),
                 "reference_gn_loss": reference_gn_loss,
                 "velocity_field_loss": velocity_field_loss,
+                "cfm_loss": cfm_loss,
+                "shortcut_loss": shortcut_loss,
                 "target_velocity_norm": jnp.mean(target_vel_norm),
                 "entropy": -jnp.mean(next_logp_sum),
                 "entropy_min": -jnp.max(next_logp_sum),
@@ -412,8 +454,7 @@ class HLQFlex(Algorithm):
 
     def get_deterministic_action(self, obs: np.ndarray) -> np.ndarray:
         """Sample the deterministic evaluation action as a NumPy array."""
-        key = jnp.random.key(0)
-        action = self._get_action(key, self.get_policy_params(), self.get_policy_state(), obs)
+        action = self._get_deterministic_action(self.get_policy_params(), self.get_policy_state(), obs)
         return np.asarray(action)
 
     def save_policy_structure(self, root: os.PathLike, dummy_obs: jax.Array) -> None:

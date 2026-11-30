@@ -38,7 +38,7 @@ from relax.algorithm.dpmd import DPMD
 from relax.algorithm.idem import IDEM
 from relax.algorithm.crossq import CrossQ
 from relax.algorithm.flow_exp import FlowExp
-from relax.algorithm.hl_qflex import HLQFlex
+from relax.algorithm.fast_qflex import FastQFlex
 from relax.buffer import TreeBuffer
 from relax.network.sac import create_sac_net
 from relax.network.dsact import create_dsact_net
@@ -49,7 +49,7 @@ from relax.network.dipo import create_dipo_net
 from relax.network.diffv2 import create_diffv2_net
 from relax.network.qvpo import create_qvpo_net
 from relax.network.crossq import create_crossq_net
-from relax.network.flow import create_flow_net, create_hl_flow_net
+from relax.network.flow import create_flow_net, create_fast_flow_net
 from relax.trainer.off_policy import OffPolicyTrainer
 from relax.env import create_env, create_vector_env
 from relax.utils.experience import Experience, ObsActionPair
@@ -91,8 +91,6 @@ if __name__ == "__main__":
     parser.add_argument("--grad_step_size", type=float, default=1e-2)
     parser.add_argument("--grad_step_num", type=int, default=20)
     parser.add_argument("--record_video", action="store_true", default=False)
-    parser.add_argument("--num_bins", type=int, default=101)
-    parser.add_argument("--hl_sigma_ratio", type=float, default=0.75)
     args = parser.parse_args()
     if args.sample_per_iteration < 1:
         parser.error("--sample_per_iteration must be at least 1")
@@ -102,8 +100,9 @@ if __name__ == "__main__":
 
         config.update("jax_disable_jit", True)
 
-    if args.alg == "hl_qflex" and (args.num_bins < 2 or not 0 < args.hl_sigma_ratio < float("inf")):
-        parser.error("HL-QFlex requires at least two bins and a finite, positive sigma ratio")
+
+    if args.alg == "fast_qflex" and args.diffusion_steps < 1:
+        parser.error("Fast-QFlex requires a positive --diffusion_steps")
 
     master_seed = args.seed
     master_rng, _ = seeding(master_seed)
@@ -268,19 +267,16 @@ if __name__ == "__main__":
             hidden_sizes,
         )
         algorithm = CrossQ(agent, params, lr=args.lr, alpha_lr=args.alpha_lr)
-    elif args.alg in ("qflex", "hl_qflex"):
+    elif args.alg in ("qflex", "fast_qflex"):
         net_factory, algorithm_cls = create_flow_net, FlowExp
-        network_options = {}
-        if args.alg == "hl_qflex":
-            net_factory, algorithm_cls = create_hl_flow_net, HLQFlex
-            network_options = dict(num_bins=args.num_bins, hl_sigma_ratio=args.hl_sigma_ratio)
+        if args.alg == "fast_qflex":
+            net_factory, algorithm_cls = create_fast_flow_net, FastQFlex
         agent, params = net_factory(
             init_network_key,
             obs_dim,
             act_dim,
             hidden_sizes,
             num_timesteps=args.diffusion_steps,
-            **network_options,
         )
         algorithm = algorithm_cls(
             agent,
@@ -324,7 +320,7 @@ if __name__ == "__main__":
     log_git_details(log_file=os.path.join(exp_dir, f"{args.alg}.diff"))
 
     args_dict = vars(args)
-    algorithm_source = "hl_qflex" if args.alg == "hl_qflex" else "flow_exp"
+    algorithm_source = "fast_qflex" if args.alg == "fast_qflex" else "flow_exp"
     with open(f"./relax/algorithm/{algorithm_source}.py", "r") as f:
         flow_code = f.read()
         f.close()

@@ -247,18 +247,6 @@ class QNetBN(hk.Module):
 
 @dataclass
 @fix_repr
-class QNetDistBN(hk.Module):
-    hidden_sizes: Sequence[int]
-    num_bins: int = 101
-    activation: Activation = jax.nn.silu
-
-    def __call__(self, obs: jax.Array, act: jax.Array, is_training: bool = False) -> jax.Array:
-        x = jnp.concatenate((obs, act), axis=-1)
-        return mlp_with_bn_q(x, self.hidden_sizes, self.num_bins, self.activation, Identity, is_training=is_training)
-
-
-@dataclass
-@fix_repr
 class DistributionalQNet(hk.Module):
     hidden_sizes: Sequence[int]
     activation: Activation
@@ -419,6 +407,23 @@ class FlowVelocityFieldBN(hk.Module):
         return mlp_with_bn(input, self.hidden_sizes, self.act_dim, self.activation, self.output_activation, 
                            is_training=is_training
                                   )
+
+@dataclass
+@fix_repr
+class ShortcutVelocityFieldBN(hk.Module):
+    act_dim: int
+    hidden_sizes: Sequence[int]
+    activation: Activation = jax.nn.relu
+    output_activation: Activation = Identity
+    time_dim: int = 16
+
+    def __call__(self, obs, act, t, d, is_training=False):
+        t_emb = scaled_sinusoidal_encoding(t.squeeze(-1), dim=self.time_dim, batch_shape=obs.shape[:-1])
+        d_emb = scaled_sinusoidal_encoding(d.squeeze(-1), dim=self.time_dim, batch_shape=obs.shape[:-1])
+        x = jnp.atleast_2d(jnp.concatenate((obs, act, t_emb, d_emb), axis=-1))
+        return mlp_with_bn(x, self.hidden_sizes, self.act_dim, self.activation,
+                           self.output_activation, is_training=is_training)
+
 
 @dataclass
 @fix_repr

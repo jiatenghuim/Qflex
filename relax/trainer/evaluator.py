@@ -69,8 +69,8 @@ if __name__ == "__main__":
     env_seed, env_action_seed, policy_seed = map(int, master_rng.integers(0, 2**32 - 1, 3))
     env, _, _ = create_env(args.env, env_seed, env_action_seed)
     print(args.policy_root)
-    is_aio = args.policy_root.name.startswith("aio_qflex_")
-    if not is_aio and ("crossq" in args.policy_root.name):
+    uses_saved_policy = args.policy_root.name.startswith(("aio_qflex_", "fast_qflex_"))
+    if not uses_saved_policy and ("crossq" in args.policy_root.name):
         with open(f"{args.policy_root}/config.yaml", "r") as f:
             config = yaml.safe_load(f)
         hidden_num = config["hidden_num"]
@@ -88,7 +88,7 @@ if __name__ == "__main__":
             act_dim=env.action_space.shape[0],
             hidden_sizes=hidden_sizes,
         )
-    elif not is_aio and ("flow" in args.policy_root.name or "qflex" in args.policy_root.name):
+    elif not uses_saved_policy and ("flow" in args.policy_root.name or "qflex" in args.policy_root.name):
         with open(f"{args.policy_root}/config.yaml", "r") as f:
             config = yaml.safe_load(f)
         hidden_num = config["hidden_num"]
@@ -112,7 +112,7 @@ if __name__ == "__main__":
     @jax.jit
     def policy_fn(policy_params, obs):
         """Dispatch persisted policies and Qflex/CrossQ network policies."""
-        if is_aio:
+        if uses_saved_policy:
             return policy(*policy_params, obs).flatten()
         if "crossq" in args.policy_root.name or "flow" in args.policy_root.name or "qflex" in args.policy_root.name:
             policy_param, policy_state = policy_params
