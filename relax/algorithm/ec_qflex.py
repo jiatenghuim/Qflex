@@ -242,7 +242,12 @@ class ECQFlex(Algorithm):
                     reference_gn_params, reference_gn_state, next_obs, is_training=False
                 )
                 noise = jax.random.normal(mc_normal_eval_key, (batch_size, candidates, act_dim))
-                sources = jnp.tanh(mean[:, None, :] + std[:, None, :] * noise)
+                ranks = jnp.arange(candidates)
+                scales = jnp.exp2(ranks.astype(std.dtype))
+                floors = jnp.array([0.0, 0.1, 0.25, 0.5], dtype=std.dtype)
+                floors = floors[jnp.minimum(ranks, floors.size - 1)]
+                effective_std = jnp.maximum(std[:, None, :] * scales[None, :, None], floors[None, :, None])
+                sources = jnp.tanh(mean[:, None, :] + effective_std * noise)
                 action_init = sources[:, 0]
                 flat_init = sources.reshape(-1, act_dim)
                 repeated_obs = jnp.repeat(next_obs, candidates, axis=0)
