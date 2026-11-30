@@ -292,7 +292,7 @@ if __name__ == "__main__":
             hidden_sizes,
         )
         algorithm = CrossQ(agent, params, lr=args.lr, alpha_lr=args.alpha_lr)
-    elif args.alg in ("qflex", "o_qflex", "cl_qflex"):
+    elif args.alg in ("qflex", "o_qflex", "oepa_qflex", "cl_qflex"):
         agent, params = create_flow_net(
             init_network_key,
             obs_dim,
@@ -311,6 +311,9 @@ if __name__ == "__main__":
             )
         elif args.alg == "o_qflex":
             flow_options = dict(use_optimistic_flow=True)
+        elif args.alg == "oepa_qflex":
+            samples_per_update = getattr(env.unwrapped, "num_envs", 1) * args.sample_per_iteration
+            flow_options = dict(acceptance_anneal_updates=max(1, args.total_step // samples_per_update))
         algorithm = algorithm_cls(
             agent,
             params,
