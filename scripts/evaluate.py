@@ -38,7 +38,7 @@ from relax.network.flow import create_flow_net  # noqa: E402
 from relax.utils.persistence import PersistFunction  # noqa: E402
 
 
-NETWORK_POLICY_ALGS = {"crossq", "flow", "flowexp", "qflex", "aio_qflex"}
+NETWORK_POLICY_ALGS = {"crossq", "flow", "flowexp", "qflex", "hl_qflex", "aio_qflex"}
 
 
 def parse_args():
@@ -73,6 +73,8 @@ def infer_algorithm(config: dict, policy_root: Path) -> str:
     if alg:
         return alg
     run_name = policy_root.name.lower()
+    if run_name.startswith("hl_qflex_"):
+        return "hl_qflex"
     if run_name.startswith("aio_qflex_"):
         return "aio_qflex"
     for candidate in NETWORK_POLICY_ALGS:

@@ -38,8 +38,7 @@ from relax.algorithm.dpmd import DPMD
 from relax.algorithm.idem import IDEM
 from relax.algorithm.crossq import CrossQ
 from relax.algorithm.flow_exp import FlowExp
-from relax.algorithm.cl_qflex import CLQFlex
-from relax.algorithm.aio_qflex import AIOQFlex
+from relax.algorithm.hl_qflex import HLQFlex
 from relax.buffer import TreeBuffer
 from relax.network.sac import create_sac_net
 from relax.network.dsact import create_dsact_net
@@ -50,7 +49,7 @@ from relax.network.dipo import create_dipo_net
 from relax.network.diffv2 import create_diffv2_net
 from relax.network.qvpo import create_qvpo_net
 from relax.network.crossq import create_crossq_net
-from relax.network.flow import create_aio_flow_net, create_flow_net
+from relax.network.flow import create_flow_net, create_hl_flow_net
 from relax.trainer.off_policy import OffPolicyTrainer
 from relax.env import create_env, create_vector_env
 from relax.utils.experience import Experience, ObsActionPair
@@ -92,26 +91,8 @@ if __name__ == "__main__":
     parser.add_argument("--grad_step_size", type=float, default=1e-2)
     parser.add_argument("--grad_step_num", type=int, default=20)
     parser.add_argument("--record_video", action="store_true", default=False)
-    parser.add_argument("--num_flow_particles", type=int, default=8)
-    parser.add_argument("--beta_opt", type=float, default=0.5)
-    parser.add_argument("--lambda_precond", type=float, default=1e-2)
-    parser.add_argument("--tau_lang", type=float, default=1e-4)
-    parser.add_argument("--target_ess_ratio", type=float, default=0.5)
-    parser.add_argument("--init_tau_ess", type=float, default=1.0)
-    parser.add_argument("--alpha_ent_init", type=float, default=1e-3)
-    parser.add_argument("--target_entropy_scale", type=float, default=-0.5)
-    parser.add_argument("--use_latent_mirror", type=int, choices=(0, 1), default=0)
-    parser.add_argument("--use_affine_precond", type=int, choices=(0, 1), default=1)
-    parser.add_argument("--use_optimistic_ucb", type=int, choices=(0, 1), default=1)
-    parser.add_argument("--use_pos_filter", type=int, choices=(0, 1), default=1)
-    parser.add_argument("--use_flow_entropy", type=int, choices=(0, 1), default=0)
-    parser.add_argument("--use_flow_td_target", type=int, choices=(0, 1), default=0)
-    parser.add_argument("--td_flow_steps", type=int, default=5)
-    parser.add_argument("--src_align_weight", type=float, default=0.05)
-    parser.add_argument("--use_flow_td", type=int, choices=(0, 1), default=1)
-    parser.add_argument("--use_stay_gate", type=int, choices=(0, 1), default=1)
-    parser.add_argument("--use_src_pullback", type=int, choices=(0, 1), default=1)
-    parser.add_argument("--lambda_pull", type=float, default=0.01)
+    parser.add_argument("--num_bins", type=int, default=101)
+    parser.add_argument("--hl_sigma_ratio", type=float, default=0.75)
     args = parser.parse_args()
     if args.sample_per_iteration < 1:
         parser.error("--sample_per_iteration must be at least 1")
@@ -121,13 +102,8 @@ if __name__ == "__main__":
 
         config.update("jax_disable_jit", True)
 
-    if args.alg == "aio_qflex":
-        if min(args.num_flow_particles, args.diffusion_steps, args.td_flow_steps, args.grad_step_num) < 1:
-            parser.error("AIO-QFlex particle count and step counts must be positive")
-        if min(args.lambda_precond, args.tau_lang, args.grad_step_size) < 0:
-            parser.error("AIO-QFlex regularization, Langevin temperature and gradient step size must be nonnegative")
-        if not (0 < args.target_ess_ratio <= 1 and args.init_tau_ess > 0 and args.alpha_ent_init > 0):
-            parser.error("AIO-QFlex requires ESS ratio in (0, 1] and positive initial temperatures")
+    if args.alg == "hl_qflex" and (args.num_bins < 2 or not 0 < args.hl_sigma_ratio < float("inf")):
+        parser.error("HL-QFlex requires at least two bins and a finite, positive sigma ratio")
 
     master_seed = args.seed
     master_rng, _ = seeding(master_seed)
@@ -292,28 +268,20 @@ if __name__ == "__main__":
             hidden_sizes,
         )
         algorithm = CrossQ(agent, params, lr=args.lr, alpha_lr=args.alpha_lr)
-    elif args.alg in ("qflex", "o_qflex", "oepa_qflex", "cl_qflex"):
-        agent, params = create_flow_net(
+    elif args.alg in ("qflex", "hl_qflex"):
+        net_factory, algorithm_cls = create_flow_net, FlowExp
+        network_options = {}
+        if args.alg == "hl_qflex":
+            net_factory, algorithm_cls = create_hl_flow_net, HLQFlex
+            network_options = dict(num_bins=args.num_bins, hl_sigma_ratio=args.hl_sigma_ratio)
+        agent, params = net_factory(
             init_network_key,
             obs_dim,
             act_dim,
             hidden_sizes,
             num_timesteps=args.diffusion_steps,
-            use_bn=True,
-            learn_reference_gn=True,
+            **network_options,
         )
-        algorithm_cls = CLQFlex if args.alg == "cl_qflex" else FlowExp
-        flow_options = {}
-        if args.alg == "cl_qflex":
-            flow_options = dict(
-                use_flow_td=bool(args.use_flow_td), use_stay_gate=bool(args.use_stay_gate),
-                use_src_pullback=bool(args.use_src_pullback), lambda_pull=args.lambda_pull,
-            )
-        elif args.alg == "o_qflex":
-            flow_options = dict(use_optimistic_flow=True)
-        elif args.alg == "oepa_qflex":
-            samples_per_update = getattr(env.unwrapped, "num_envs", 1) * args.sample_per_iteration
-            flow_options = dict(acceptance_anneal_updates=max(1, args.total_step // samples_per_update))
         algorithm = algorithm_cls(
             agent,
             params,
@@ -321,26 +289,6 @@ if __name__ == "__main__":
             alpha_lr=args.alpha_lr,
             grad_step_size=args.grad_step_size,
             grad_step_num=args.grad_step_num,
-            **flow_options,
-        )
-    elif args.alg == "aio_qflex":
-        agent, params = create_aio_flow_net(
-            init_network_key, obs_dim, act_dim, hidden_sizes,
-            num_timesteps=args.diffusion_steps, use_latent_mirror=bool(args.use_latent_mirror),
-        )
-        algorithm = AIOQFlex(
-            agent, params, lr=args.lr, alpha_lr=args.alpha_lr,
-            grad_step_size=args.grad_step_size, grad_step_num=args.grad_step_num,
-            num_particles=args.num_flow_particles, beta_opt=args.beta_opt,
-            lambda_precond=args.lambda_precond, tau_lang=args.tau_lang,
-            target_ess_ratio=args.target_ess_ratio, init_tau_ess=args.init_tau_ess,
-            alpha_ent_init=args.alpha_ent_init, target_entropy_scale=args.target_entropy_scale,
-            src_align_weight=args.src_align_weight, td_flow_steps=args.td_flow_steps,
-            use_affine_precond=bool(args.use_affine_precond),
-            use_optimistic_ucb=bool(args.use_optimistic_ucb),
-            use_pos_filter=bool(args.use_pos_filter),
-            use_flow_entropy=bool(args.use_flow_entropy),
-            use_flow_td_target=bool(args.use_flow_td_target),
         )
     else:
         raise ValueError(f"Invalid algorithm {args.alg}!")
@@ -376,7 +324,7 @@ if __name__ == "__main__":
     log_git_details(log_file=os.path.join(exp_dir, f"{args.alg}.diff"))
 
     args_dict = vars(args)
-    algorithm_source = args.alg if args.alg in ("aio_qflex", "cl_qflex") else "flow_exp"
+    algorithm_source = "hl_qflex" if args.alg == "hl_qflex" else "flow_exp"
     with open(f"./relax/algorithm/{algorithm_source}.py", "r") as f:
         flow_code = f.read()
         f.close()

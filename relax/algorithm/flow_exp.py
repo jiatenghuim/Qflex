@@ -49,8 +49,6 @@ class FlowExp(Algorithm):
         reward_scale: float = 1,
         grad_step_size: float = 1e-2,
         grad_step_num: int = 20,
-        use_optimistic_flow: bool = False,
-        acceptance_anneal_updates: int = 0,
     ):
         """Initialize Qflex networks, optimizers, and the JIT update."""
         self.agent = agent
@@ -109,10 +107,6 @@ class FlowExp(Algorithm):
                 state.opt_state
             )
             ref_eval_key, vel_eval_key, mc_normal_eval_key = jax.random.split(key, 3)
-
-            if acceptance_anneal_updates:
-                progress = jnp.minimum(q1_opt_state[0].count / acceptance_anneal_updates, 1.0)
-                beta = 0.5 + (0.1 - 0.5) * progress
 
             reward *= self.reward_scale
 
@@ -217,30 +211,23 @@ class FlowExp(Algorithm):
                     )
                 )
 
-                def q_pair(action):
+                def q_eval(action):
+                    """Evaluate the clipped double-Q target for a batch of actions."""
                     q1, _ = self.agent.q(target_q1_params, q1_state, next_obs, action, is_training=False)
                     q2, _ = self.agent.q(target_q2_params, q2_state, next_obs, action, is_training=False)
-                    return q1, q2
-
-                def q_eval(action):
-                    return jnp.minimum(*q_pair(action))
+                    q = jnp.minimum(q1, q2)
+                    return q
 
                 def q_singe_eval(single_obs, single_action):
-                    """Evaluate the exploration objective for one action gradient."""
+                    """Evaluate one observation/action pair for action gradients."""
                     single_obs = single_obs.reshape(1, -1)
                     single_action = single_action.reshape(1, -1)
                     q1, _ = self.agent.q(target_q1_params, q1_state, single_obs, single_action, is_training=False)
                     q2, _ = self.agent.q(target_q2_params, q2_state, single_obs, single_action, is_training=False)
-                    if use_optimistic_flow:
-                        return 0.5 * (q1 + q2) + 0.25 * jnp.abs(q1 - q2)
                     q = jnp.minimum(q1, q2)
                     return q
 
-                def q_mean(action):
-                    q1, q2 = q_pair(action)
-                    return 0.5 * (q1 + q2)
-
-                q_init = q_mean(action_init) if acceptance_anneal_updates else q_eval(action_init)
+                q_init = q_eval(action_init)
                 lb = -jnp.ones_like(action_init)
                 ub = jnp.ones_like(action_init)
 
@@ -270,40 +257,18 @@ class FlowExp(Algorithm):
 
                 noises = jax.random.normal(mc_normal_eval_key, (grad_step_num, action.shape[0], action.shape[1]))
 
-                if acceptance_anneal_updates:
-                    def optimistic_value(y):
-                        q1, q2 = q_pair(y)
-                        mean = 0.5 * (q1 + q2)
-                        return jnp.sum(mean + 0.5 * beta * jnp.abs(q1 - q2)), mean
+                final_update, updated_init = jax.lax.scan(q_flow_construction, action_init, noises)
 
-                    def accept(y, q_avg, best_y, best_q):
-                        improve = q_avg > best_q
-                        return jnp.where(improve[:, None], y, best_y), jnp.where(improve, q_avg, best_q)
+                grad_norm = jnp.mean(updated_init[1])
+                grad_max = jnp.mean(updated_init[2])
 
-                    def optimistic_step(carry, _):
-                        y, best_y, best_q = carry
-                        (_, q_avg), grad = jax.value_and_grad(optimistic_value, has_aux=True)(y)
-                        best_y, best_q = accept(y, q_avg, best_y, best_q)
-                        norm = jnp.linalg.norm(grad, axis=-1, keepdims=True)
-                        step_size = jnp.minimum(grad_step_size, 2 * jnp.sqrt(y.shape[-1]) / (norm + 1e-6))
-                        return (y + step_size * grad, best_y, best_q), (
-                            jnp.linalg.norm(grad), jnp.max(jnp.abs(grad)),
-                        )
+                y_flow_update = final_update
+                y_diff = y_flow_update - action_init
+                action_flow_update = y_flow_update
 
-                    (final_update, best_y, best_q), (norms, maxima) = jax.lax.scan(
-                        optimistic_step, (action_init, action_init, q_init), noises
-                    )
-                    # The scan scores each pre-step action. Include the final endpoint too.
-                    action_flow_update, q_flow_update = accept(final_update, q_mean(final_update), best_y, best_q)
-                    grad_norm, grad_max = jnp.mean(norms), jnp.mean(maxima)
-                    action_flow_update = jax.lax.stop_gradient(action_flow_update)
-                else:
-                    final_update, updated_init = jax.lax.scan(q_flow_construction, action_init, noises)
-                    grad_norm = jnp.mean(updated_init[1])
-                    grad_max = jnp.mean(updated_init[2])
-                    action_flow_update = jax.lax.stop_gradient(final_update)
-                    q_flow_update = q_eval(action_flow_update)
-                y_diff = (action_flow_update if acceptance_anneal_updates else final_update) - action_init
+                action_flow_update = jax.lax.stop_gradient(action_flow_update)
+
+                q_flow_update = q_eval(action_flow_update)
 
                 q_diff_init = q_flow_update - q_init
                 q_diff_flow = q_diff_init
@@ -435,9 +400,6 @@ class FlowExp(Algorithm):
                 "bound_width_mean": jnp.mean(jnp.mean(bound_width, axis=1)),
                 "bound_width_max": jnp.mean(jnp.max(bound_width, axis=1)),
             }
-
-            if acceptance_anneal_updates:
-                info["optimistic_beta"] = beta
 
             return state, info
 

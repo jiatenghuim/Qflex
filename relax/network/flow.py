@@ -12,7 +12,9 @@ from relax.network.blocks import (
     PolicyNet,
     PolicyNetBN,
     QNetBN,
+    QNetDistBN,
 )
+from relax.utils.hl_gauss import SymlogHLGauss
 from relax.utils.flow_matching import FlowMatching, sample_aio_bn_fn, simple_euler
 
 
@@ -182,14 +184,16 @@ def create_flow_net(
     template_act: jax.Array = None,
     use_bn: bool = True,
     learn_reference_gn: bool = True,
+    _hl_gauss: Optional[SymlogHLGauss] = None,
 ) -> Tuple[FlowNet, FlowParams]:
     """Create Qflex networks and initialize their parameters."""
     if use_bn:
-        q = hk.without_apply_rng(
-            hk.transform_with_state(
-                lambda obs, act, is_training: QNetBN(hidden_sizes, activation)(obs, act, is_training=is_training)
-            )
-        )
+        def critic(obs, act, is_training):
+            if _hl_gauss is not None:
+                return QNetDistBN(hidden_sizes, _hl_gauss.num_bins)(obs, act, is_training=is_training)
+            return QNetBN(hidden_sizes, activation)(obs, act, is_training=is_training)
+
+        q = hk.without_apply_rng(hk.transform_with_state(critic))
         velocity_field = hk.without_apply_rng(
             hk.transform_with_state(
                 lambda obs, act, t, is_training: FlowVelocityFieldBN(act_dim, hidden_sizes, velocity_activation)(
@@ -268,6 +272,23 @@ def create_flow_net(
     )
 
     return net, params
+
+
+@dataclass
+class HLFlowNet(FlowNet):
+    hl_gauss: Optional[SymlogHLGauss] = None
+
+    def q_value(self, params, state, obs, act, is_training=False):
+        logits, state = self.q(params, state, obs, act, is_training=is_training)
+        return self.hl_gauss.logits_to_value(logits), state
+
+
+def create_hl_flow_net(key, obs_dim, act_dim, hidden_sizes, *, num_timesteps=20,
+                       num_bins=101, hl_sigma_ratio=0.75):
+    hl_gauss = SymlogHLGauss(num_bins=num_bins, sigma_ratio=hl_sigma_ratio)
+    net, params = create_flow_net(key, obs_dim, act_dim, hidden_sizes,
+                                  num_timesteps=num_timesteps, _hl_gauss=hl_gauss)
+    return HLFlowNet(**vars(net), hl_gauss=hl_gauss), params
 
 
 @dataclass

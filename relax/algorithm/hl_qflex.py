@@ -13,7 +13,7 @@ import haiku as hk
 from relax.algorithm.base import Algorithm
 from relax.utils.experience import Experience
 from relax.utils.typing_utils import Metric
-from relax.network.flow import FlowNet, FlowParams
+from relax.network.flow import HLFlowNet, FlowParams
 from relax.utils.persistence import make_persist
 
 
@@ -34,12 +34,12 @@ class FlowExpTrainState(NamedTuple):
     opt_state: FlowExpOptStates
 
 
-class CLQFlex(Algorithm):
+class HLQFlex(Algorithm):
     """Off-policy Qflex algorithm with Q-guided flow construction."""
 
     def __init__(
         self,
-        agent: FlowNet,
+        agent: HLFlowNet,
         params: FlowParams,
         *,
         gamma: float = 0.99,
@@ -49,10 +49,6 @@ class CLQFlex(Algorithm):
         reward_scale: float = 1,
         grad_step_size: float = 1e-2,
         grad_step_num: int = 20,
-        use_flow_td: bool = True,
-        use_stay_gate: bool = True,
-        use_src_pullback: bool = True,
-        lambda_pull: float = 0.01,
     ):
         """Initialize Qflex networks, optimizers, and the JIT update."""
         self.agent = agent
@@ -118,50 +114,24 @@ class CLQFlex(Algorithm):
                 ref_eval_key, reference_gn_params, reference_gn_state, next_obs, is_training=False
             )
 
-            if use_flow_td:
-                next_action, _ = self.agent.flow.sample(
-                    ref_eval_key, next_obs, velocity_field_params, velocity_field_state,
-                    reference_gn_params, reference_gn_state, is_training=False,
-                )
-                next_action = jax.lax.stop_gradient(next_action)
-
             action_max = jnp.max(jnp.abs(action), axis=1, keepdims=True)
             next_logp_sum = jnp.sum(next_logp, axis=-1)
-            catted_q1, _ = self.agent.q(
-                q1_params,
-                q1_state,
-                jnp.concatenate([obs, next_obs], axis=0),
-                jnp.concatenate([action, next_action], axis=0),
-                is_training=True,
-            )
+            paired_obs = jnp.concatenate([obs, next_obs], axis=0)
+            paired_action = jnp.concatenate([action, next_action], axis=0)
 
-            catted_q2, _ = self.agent.q(
-                q2_params,
-                q2_state,
-                jnp.concatenate([obs, next_obs], axis=0),
-                jnp.concatenate([action, next_action], axis=0),
-                is_training=True,
-            )
+            def paired_q(params, bn_state):
+                logits, bn_state = self.agent.q(params, bn_state, paired_obs, paired_action, is_training=True)
+                current, target = jnp.split(logits, 2)
+                return current, target, bn_state
 
-            _, q1_target = jnp.split(catted_q1, 2)
-            _, q2_target = jnp.split(catted_q2, 2)
-
-            q_target = jnp.minimum(q1_target, q2_target)
-            q_backup = reward + (1 - done) * self.gamma * q_target
+            hl_gauss = self.agent.hl_gauss
+            target1 = hl_gauss.logits_to_value(paired_q(q1_params, q1_state)[1])
+            target2 = hl_gauss.logits_to_value(paired_q(q2_params, q2_state)[1])
+            q_backup = jax.lax.stop_gradient(reward + (1 - done) * self.gamma * jnp.minimum(target1, target2))
 
             def q_loss_fn(q_params: hk.Params, q_state: hk.State) -> jax.Array:
-                """Compute Bellman regression loss for one Q network."""
-                catted_q, q_state = self.agent.q(
-                    q_params,
-                    q_state,
-                    jnp.concatenate([obs, next_obs], axis=0),
-                    jnp.concatenate([action, next_action], axis=0),
-                    is_training=True,
-                )
-                current_q_values, _ = jnp.split(catted_q, 2)
-
-                q_loss = jnp.mean((current_q_values - jax.lax.stop_gradient(q_backup)) ** 2)
-                return q_loss, q_state
+                current_logits, _, q_state = paired_q(q_params, q_state)
+                return hl_gauss.cross_entropy_loss(current_logits, q_backup), q_state
 
             (q1_loss, q1_state), q1_grads = jax.value_and_grad(q_loss_fn, has_aux=True)(q1_params, q1_state)
             (q2_loss, q2_state), q2_grads = jax.value_and_grad(q_loss_fn, has_aux=True)(q2_params, q2_state)
@@ -171,7 +141,49 @@ class CLQFlex(Algorithm):
             q1_params = optax.apply_updates(q1_params, q1_update)
             q2_params = optax.apply_updates(q2_params, q2_update)
 
-            def build_flow_targets(reference_gn_params, reference_gn_state):
+            def reference_gn_loss_fn(
+                reference_gn_params: hk.Params,
+                reference_gn_state: hk.State,
+                q1_state: hk.State,
+                q2_state: hk.State,
+            ) -> jax.Array:
+                """Train the reference Gaussian toward high-Q actions."""
+                new_action, new_logp, reference_gn_state, new_mean, new_std = self.agent.evaluate_reference(
+                    ref_eval_key, reference_gn_params, reference_gn_state, obs, is_training=True
+                )
+
+                q1, _ = self.agent.q_value(target_q1_params, q1_state, obs, new_action, is_training=False)
+                q2, _ = self.agent.q_value(target_q2_params, q2_state, obs, new_action, is_training=False)
+                q = jnp.minimum(q1, q2)
+
+                reference_gn_loss = -q.reshape(-1, 1)
+                return jnp.mean(reference_gn_loss), (q1, q2, reference_gn_state, new_logp)
+
+            if self.agent.reference_gn is not None:
+                (reference_gn_loss, aux), reference_gn_grads = jax.value_and_grad(reference_gn_loss_fn, has_aux=True)(
+                    reference_gn_params,
+                    reference_gn_state,
+                    q1_state,
+                    q2_state,
+                )
+                q1, q2, reference_gn_state, new_logp = aux
+
+                reference_gn_update, reference_gn_opt_state = self.reference_gn_optim.update(
+                    reference_gn_grads, reference_gn_opt_state
+                )
+                reference_gn_params = optax.apply_updates(reference_gn_params, reference_gn_update)
+            else:
+                reference_gn_loss = 0
+                new_logp = 0
+
+            def velocity_field_loss_fn(
+                velocity_field_params: hk.Params,
+                reference_gn_params: hk.Params,
+                velocity_field_state: hk.State,
+                reference_gn_state: hk.State,
+            ) -> jax.Array:
+                """Fit the velocity field to the Q-guided action update."""
+
                 grad_step_num = self.grad_step_num
 
                 action_init, init_logp, reference_gn_state, reference_mean, reference_std = (
@@ -182,8 +194,8 @@ class CLQFlex(Algorithm):
 
                 def q_eval(action):
                     """Evaluate the clipped double-Q target for a batch of actions."""
-                    q1, _ = self.agent.q(target_q1_params, q1_state, next_obs, action, is_training=False)
-                    q2, _ = self.agent.q(target_q2_params, q2_state, next_obs, action, is_training=False)
+                    q1, _ = self.agent.q_value(target_q1_params, q1_state, next_obs, action, is_training=False)
+                    q2, _ = self.agent.q_value(target_q2_params, q2_state, next_obs, action, is_training=False)
                     q = jnp.minimum(q1, q2)
                     return q
 
@@ -191,8 +203,8 @@ class CLQFlex(Algorithm):
                     """Evaluate one observation/action pair for action gradients."""
                     single_obs = single_obs.reshape(1, -1)
                     single_action = single_action.reshape(1, -1)
-                    q1, _ = self.agent.q(target_q1_params, q1_state, single_obs, single_action, is_training=False)
-                    q2, _ = self.agent.q(target_q2_params, q2_state, single_obs, single_action, is_training=False)
+                    q1, _ = self.agent.q_value(target_q1_params, q1_state, single_obs, single_action, is_training=False)
+                    q2, _ = self.agent.q_value(target_q2_params, q2_state, single_obs, single_action, is_training=False)
                     q = jnp.minimum(q1, q2)
                     return q
 
@@ -242,82 +254,6 @@ class CLQFlex(Algorithm):
                 q_diff_init = q_flow_update - q_init
                 q_diff_flow = q_diff_init
 
-                pos_mask = jax.lax.stop_gradient(q_diff_init.reshape(-1) > 0.0)
-                action_flow_target = action_flow_update
-                if use_stay_gate:
-                    action_flow_target = jnp.where(pos_mask[:, None], action_flow_update, action_init)
-                return (action_init, action_flow_target, pos_mask, q_flow_update, q_init,
-                        q_diff_init, q_diff_flow, y_diff, grad_norm, grad_max, ub - lb)
-
-            # Freeze targets under the pre-update reference for the pullback M-step.
-            frozen_targets = None
-            if use_src_pullback and self.agent.reference_gn is not None:
-                frozen_targets = jax.lax.stop_gradient(build_flow_targets(reference_gn_params, reference_gn_state))
-
-            def reference_gn_loss_fn(
-                reference_gn_params: hk.Params,
-                reference_gn_state: hk.State,
-                q1_state: hk.State,
-                q2_state: hk.State,
-            ) -> jax.Array:
-                """Train the reference Gaussian toward high-Q actions."""
-                new_action, new_logp, reference_gn_state, new_mean, new_std = self.agent.evaluate_reference(
-                    ref_eval_key, reference_gn_params, reference_gn_state, obs, is_training=True
-                )
-
-                q1, _ = self.agent.q(target_q1_params, q1_state, obs, new_action, is_training=False)
-                q2, _ = self.agent.q(target_q2_params, q2_state, obs, new_action, is_training=False)
-                q = jnp.minimum(q1, q2)
-
-                reference_gn_loss = -q.reshape(-1, 1)
-                base_loss = jnp.mean(reference_gn_loss)
-                pull_loss = jnp.zeros_like(base_loss)
-                if use_src_pullback:
-                    _, action_flow_target, pos_mask, *_ = frozen_targets
-                    (mean_next, std_next), _ = self.agent.reference_gn.apply(
-                        reference_gn_params, reference_gn_state, next_obs, is_training=False
-                    )
-                    a_mean = jnp.tanh(mean_next)
-                    a_std = jnp.clip(std_next, 0.05, 1.0)
-                    a_tgt = jnp.clip(action_flow_target, -0.999, 0.999)
-                    nll = jnp.mean(0.5 * ((a_tgt - a_mean) / a_std) ** 2 + jnp.log(a_std), axis=-1)
-                    pull_loss = jnp.mean(jnp.where(pos_mask, nll, 0.0))
-                    q_scale = jax.lax.stop_gradient(jnp.maximum(jnp.mean(jnp.abs(q)), 1.0))
-                    base_loss = base_loss + lambda_pull * q_scale * pull_loss
-                return base_loss, (q1, q2, reference_gn_state, new_logp, pull_loss)
-
-            if self.agent.reference_gn is not None:
-                (reference_gn_loss, aux), reference_gn_grads = jax.value_and_grad(reference_gn_loss_fn, has_aux=True)(
-                    reference_gn_params,
-                    reference_gn_state,
-                    q1_state,
-                    q2_state,
-                )
-                q1, q2, reference_gn_state, new_logp, pull_loss = aux
-
-                reference_gn_update, reference_gn_opt_state = self.reference_gn_optim.update(
-                    reference_gn_grads, reference_gn_opt_state
-                )
-                reference_gn_params = optax.apply_updates(reference_gn_params, reference_gn_update)
-            else:
-                reference_gn_loss = 0
-                new_logp = 0
-                pull_loss = 0.0
-
-            def velocity_field_loss_fn(
-                velocity_field_params: hk.Params,
-                reference_gn_params: hk.Params,
-                velocity_field_state: hk.State,
-                reference_gn_state: hk.State,
-            ) -> jax.Array:
-                """Fit the velocity field to the Q-guided action update."""
-
-                targets = frozen_targets
-                if targets is None:
-                    targets = build_flow_targets(reference_gn_params, reference_gn_state)
-                (action_init, action_flow_target, _, q_flow_update, q_init,
-                 q_diff_init, q_diff_flow, y_diff, grad_norm, grad_max, bound__width) = targets
-
                 mc_num = 1
                 wide_obs = jnp.repeat(next_obs, mc_num, axis=0)
                 t = jax.random.uniform(vel_eval_key, (next_obs.shape[0] * mc_num, 1))
@@ -325,7 +261,7 @@ class CLQFlex(Algorithm):
                 normal_sample = action_init
                 wide_normal_sample = jnp.repeat(normal_sample, mc_num, axis=0)
 
-                wide_updated_action = jnp.repeat(action_flow_target, mc_num, axis=0)
+                wide_updated_action = jnp.repeat(action_flow_update, mc_num, axis=0)
                 temp_action = (1 - t) * wide_normal_sample + t * wide_updated_action
                 temp_velocity, velocity_field_state = self.agent.flow.velocity_field_apply(
                     velocity_field_params, velocity_field_state, wide_obs, temp_action, t, is_training=True
@@ -337,6 +273,7 @@ class CLQFlex(Algorithm):
                 target_vel_norm = jnp.linalg.norm(target_velocity, axis=1)
                 target_vel_max = jnp.max(jnp.abs(target_velocity), axis=1)
 
+                bound__width = ub - lb
                 return jnp.mean(velocity_loss), (
                     velocity_field_state,
                     target_vel_norm,
@@ -386,8 +323,8 @@ class CLQFlex(Algorithm):
             )
 
             def q_eval(action, obs):
-                q1, _ = self.agent.q(target_q1_params, q1_state, obs, action, is_training=False)
-                q2, _ = self.agent.q(target_q2_params, q2_state, obs, action, is_training=False)
+                q1, _ = self.agent.q_value(target_q1_params, q1_state, obs, action, is_training=False)
+                q2, _ = self.agent.q_value(target_q2_params, q2_state, obs, action, is_training=False)
                 q = jnp.minimum(q1, q2)
                 return q
 
@@ -444,13 +381,6 @@ class CLQFlex(Algorithm):
                 "bound_width_mean": jnp.mean(jnp.mean(bound_width, axis=1)),
                 "bound_width_max": jnp.mean(jnp.max(bound_width, axis=1)),
             }
-
-            if use_flow_td or use_stay_gate or use_src_pullback:
-                info.update(
-                    pos_improve_ratio=jnp.mean(q_diff_init > 0.0),
-                    mean_delta_q=jnp.mean(q_diff_init),
-                    pull_loss=pull_loss,
-                )
 
             return state, info
 

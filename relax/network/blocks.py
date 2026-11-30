@@ -247,6 +247,18 @@ class QNetBN(hk.Module):
 
 @dataclass
 @fix_repr
+class QNetDistBN(hk.Module):
+    hidden_sizes: Sequence[int]
+    num_bins: int = 101
+    activation: Activation = jax.nn.silu
+
+    def __call__(self, obs: jax.Array, act: jax.Array, is_training: bool = False) -> jax.Array:
+        x = jnp.concatenate((obs, act), axis=-1)
+        return mlp_with_bn_q(x, self.hidden_sizes, self.num_bins, self.activation, Identity, is_training=is_training)
+
+
+@dataclass
+@fix_repr
 class DistributionalQNet(hk.Module):
     hidden_sizes: Sequence[int]
     activation: Activation
